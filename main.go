@@ -16,13 +16,7 @@ import (
 func makeH2Request(
 	method string, url string,
 	headerMap map[string]string, requestBody io.Reader,
-	timeout int, tr http.RoundTripper, stremMode bool) error {
-
-	// Create client with timeout and transport
-	client := http.Client{
-		Timeout:   time.Duration(timeout) * time.Second,
-		Transport: tr,
-	}
+	client *http.Client, stremMode bool) error {
 
 	var reqBody *bytes.Buffer
 
@@ -94,20 +88,39 @@ func makeH2Request(
 	return nil
 }
 
-func makeHttp2Transport(url string, tlsClientConfig *tls.Config) http.RoundTripper {
-	// Only enable HTTP/2: over TLS (negotiated via ALPN) for https:// URLs,
-	// and h2c with prior knowledge for http:// URLs.
+func newClient(http1, skipVerify bool, timeout time.Duration) *http.Client {
+	tlsConfig := &tls.Config{InsecureSkipVerify: skipVerify}
 	var protocols http.Protocols
-	if strings.HasPrefix(url, "http://") {
-		protocols.SetUnencryptedHTTP2(true)
+	client := &http.Client{Timeout: timeout}
+	if http1 {
+		protocols.SetHTTP1(true)
 	} else {
 		protocols.SetHTTP2(true)
+		protocols.SetUnencryptedHTTP2(true)
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != via[0].URL.Scheme {
+				return fmt.Errorf("HTTP/2 redirect changed scheme from %s to %s", via[0].URL.Scheme, req.URL.Scheme)
+			}
+			// Keep net/http's default redirect limit when installing this policy.
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return nil
+		}
+		// A TLS server can omit ALPN. Reject it before Transport sends an HTTP/1.1 request.
+		tlsConfig.VerifyConnection = func(state tls.ConnectionState) error {
+			if state.NegotiatedProtocol != "h2" {
+				return fmt.Errorf("expected ALPN protocol h2, negotiated %q", state.NegotiatedProtocol)
+			}
+			return nil
+		}
 	}
 
-	return &http.Transport{
-		TLSClientConfig: tlsClientConfig,
+	client.Transport = &http.Transport{
+		TLSClientConfig: tlsConfig,
 		Protocols:       &protocols,
 	}
+	return client
 }
 
 func main() {
@@ -132,19 +145,7 @@ func main() {
 		}
 	}
 
-	var tlsClientConfig tls.Config
-
-	// Add TLS config if skipping verification
-	if *skipVerify {
-		tlsClientConfig.InsecureSkipVerify = true
-	}
-
-	var tr http.RoundTripper
-	if *http1Flag {
-		tr = &http.Transport{TLSClientConfig: &tlsClientConfig}
-	} else {
-		tr = makeHttp2Transport(*url, &tlsClientConfig)
-	}
+	client := newClient(*http1Flag, *skipVerify, time.Duration(*timeout)*time.Second)
 
 	var method string
 	var body io.Reader
@@ -156,7 +157,7 @@ func main() {
 	}
 
 	// Make request
-	err := makeH2Request(method, *url, headerMap, body, *timeout, tr, *streamMode)
+	err := makeH2Request(method, *url, headerMap, body, client, *streamMode)
 	if err != nil {
 		panic(err)
 	}
